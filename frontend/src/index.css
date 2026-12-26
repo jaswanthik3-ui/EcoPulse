@@ -1,0 +1,39 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body,
+  #root {
+    min-height: 100%;
+    overflow-x: hidden;
+  }
+
+  body {
+    background: linear-gradient(135deg, #e9f8ef 0%, #f4fbf6 48%, #eef7fc 100%);
+    @apply text-slate-800 font-sans;
+  }
+}
+
+@layer components {
+  .eco-card {
+    @apply bg-white/95 backdrop-blur-sm rounded-[20px] border border-eco-100 shadow-card transition-shadow duration-200 hover:shadow-soft;
+  }
+
+  .eco-glass {
+    @apply bg-white/80 backdrop-blur-md rounded-[20px] border border-white/70 shadow-card;
+  }
+
+  .eco-btn-primary {
+    @apply inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-eco-600 to-eco-500 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:from-eco-700 hover:to-eco-600 focus:outline-none focus:ring-2 focus:ring-eco-500 focus:ring-offset-2 disabled:opacity-55 disabled:cursor-not-allowed;
+  }
+
+  .eco-btn-secondary {
+    @apply inline-flex items-center justify-center gap-2 rounded-xl border border-eco-200 bg-white px-4 py-2.5 text-sm font-semibold text-eco-800 transition hover:bg-eco-50 focus:outline-none focus:ring-2 focus:ring-eco-500 focus:ring-offset-2;
+  }
+
+  .eco-input {
+    @apply w-full rounded-xl border border-eco-100 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 transition focus:border-eco-500 focus:outline-none focus:ring-2 focus:ring-eco-500/20;
+  }
+}
