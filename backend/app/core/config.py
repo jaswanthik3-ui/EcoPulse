@@ -1,6 +1,7 @@
 """Application configuration loaded from environment variables."""
 
 from functools import lru_cache
+import re
 from typing import List
 
 from pydantic import field_validator
@@ -65,7 +66,12 @@ class Settings(BaseSettings):
 
     @property
     def cors_origins_list(self) -> List[str]:
-        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+        origins: List[str] = []
+        for item in re.split(r"[,;\s]+", self.cors_origins):
+            cleaned = item.strip().strip("\"'").rstrip("/")
+            if cleaned and cleaned not in origins:
+                origins.append(cleaned)
+        return origins
 
 
 @lru_cache
