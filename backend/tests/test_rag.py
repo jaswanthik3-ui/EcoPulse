@@ -402,3 +402,98 @@ def test_call_groq_llm_retries_without_json_format_and_redacts_secrets(monkeypat
     assert "response_format" in create_mock.call_args_list[0].kwargs
     assert "response_format" not in create_mock.call_args_list[1].kwargs
     assert "gsk_test_fake_key_not_real" not in caplog.text
+
+
+def test_bm25_retrieval_relevance_sources_and_no_heavy_ml_imports():
+    import sys
+    from app.rag.retriever import RETRIEVAL_MODEL_NAME, get_index_status, retrieve_relevant_chunks
+
+    status = get_index_status()
+    assert status["embedding_model"] == RETRIEVAL_MODEL_NAME
+    assert status["total_chunks"] == 22
+    assert status["index_ready"] is True
+
+    # Ensure zero heavy ML / embedding packages are loaded at runtime
+    for heavy_pkg in ("torch", "sentence_transformers", "faiss", "transformers"):
+        assert heavy_pkg not in sys.modules
+
+    elec = retrieve_relevant_chunks("Save power on my AC bill and use LED bulbs", top_k=3)
+    assert len(elec) >= 1
+    assert elec[0]["document"] == "electricity_efficiency.md"
+    assert elec[0]["section"]
+    assert elec[0]["text"]
+    assert 0.0 < elec[0]["score"] < 1.0
+
+    carbon = retrieve_relevant_chunks("What emission factors does EcoPulse use for petrol and diesel?", top_k=2)
+    assert carbon[0]["document"] == "carbon_accounting_methodology.md"
+
+    water = retrieve_relevant_chunks("How do I stop water leaks in the bathroom?", top_k=2)
+    assert water[0]["document"] == "water_conservation.md"
+
+    waste = retrieve_relevant_chunks("How should I segregate plastic waste?", top_k=2)
+    assert waste[0]["document"] == "plastic_and_waste_reduction.md"
+
+    food = retrieve_relevant_chunks("How to reduce food waste and start composting?", top_k=2)
+    assert food[0]["document"] == "food_waste_reduction.md"
+
+    fuel = retrieve_relevant_chunks("Tips for driving fuel efficiency", top_k=2)
+    assert fuel[0]["document"] == "transport_and_fuel.md"
+
+    # Unrelated queries return no relevant matches
+    assert retrieve_relevant_chunks("Who won the 1998 World Cup final?", top_k=4) == []
+    assert retrieve_relevant_chunks("Recipe for chocolate chip cookies", top_k=4) == []
+
+
+def test_bm25_retrieval_empty_and_whitespace_queries():
+    from app.rag.retriever import retrieve_relevant_chunks
+
+    assert retrieve_relevant_chunks("") == []
+    assert retrieve_relevant_chunks("   \n\t  ") == []
+    assert retrieve_relevant_chunks("the and or of") == []
+
+
+def test_chat_end_to_end_real_bm25_retrieval_with_mocked_groq():
+    client, headers = _make_auth_client()
+    fake_llm_json = json.dumps(
+        {
+            "answer": "EcoPulse uses 0.716 kg CO2e/kWh for electricity, 2.31 kg CO2e/L for petrol, and 2.68 kg CO2e/L for diesel (carbon_accounting_methodology.md).",
+            "follow_up_questions": ["Can I override default emission factors?"],
+        }
+    )
+    with (
+        patch("app.services.rag_service.is_groq_api_key_configured", return_value=True),
+        patch(
+            "app.services.rag_service.call_groq_llm",
+            AsyncMock(return_value=(fake_llm_json, "openai/gpt-oss-120b")),
+        ),
+    ):
+        res = client.post(
+            "/api/chat/ask",
+            headers=headers,
+            json={"question": "What emission factors does EcoPulse use for petrol and diesel?"},
+        )
+
+    assert res.status_code == 200
+    body = res.json()
+    assert body["grounded"] is True
+    assert body["sources"]
+    assert body["sources"][0]["document"] == "carbon_accounting_methodology.md"
+    assert "0.716" in body["answer"]
+
+    # Outside-KB question using REAL BM25 retriever (never calls Groq)
+    with patch("app.services.rag_service.call_groq_llm", AsyncMock()) as groq_mock:
+        res_out = client.post(
+            "/api/chat/ask",
+            headers=headers,
+            json={"question": "Who won the 1998 World Cup final?"},
+        )
+    assert res_out.status_code == 200
+    assert res_out.json()["grounded"] is False
+    assert res_out.json()["sources"] == []
+    assert groq_mock.await_count == 0
+
+
+def test_chat_rejects_whitespace_only_question():
+    client, headers = _make_auth_client()
+    res = client.post("/api/chat/ask", headers=headers, json={"question": "   "})
+    assert res.status_code == 422

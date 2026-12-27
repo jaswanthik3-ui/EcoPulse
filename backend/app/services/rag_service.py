@@ -1,4 +1,4 @@
-"""Grounded RAG sustainability chatbot service (FAISS + HF + Groq)."""
+"""Grounded RAG sustainability chatbot service (lightweight BM25 + Groq)."""
 
 import json
 import logging
@@ -23,7 +23,7 @@ from app.core.config import get_settings
 
 logger = logging.getLogger(__name__)
 
-# Minimum cosine similarity score (all-MiniLM-L6-v2) required to consider context relevant
+# Minimum normalized BM25 relevance score required to consider context relevant
 MIN_RELEVANCE_SCORE = 0.28
 
 
@@ -184,6 +184,6 @@ def get_chat_sources() -> ChatSourcesResponse:
 
 
 def reindex_knowledge_base() -> ChatReindexResponse:
-    """Force a rebuild of the FAISS vector index from knowledge documents."""
+    """Force a rebuild of the lightweight BM25 knowledge base index."""
     result = build_index(force=True)
     return ChatReindexResponse(status="reindexed", **result)

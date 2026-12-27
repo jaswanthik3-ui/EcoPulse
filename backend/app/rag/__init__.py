@@ -1,1 +1,1 @@
-"""RAG pipeline (document ingestion, Hugging Face embeddings, FAISS index)."""
+"""RAG pipeline (document ingestion, lightweight pure-Python BM25 retrieval)."""

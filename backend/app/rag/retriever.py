@@ -1,25 +1,71 @@
-"""FAISS + Hugging Face (all-MiniLM-L6-v2) sustainability knowledge base retriever."""
+"""Lightweight pure-Python BM25 sustainability knowledge base retriever.
 
+Replaces runtime PyTorch / SentenceTransformers / FAISS inference so EcoPulse
+stays well within low-memory hosting limits (e.g., 512 MB Render instances)
+while preserving exact document chunks, source citations, and grounded RAG.
+"""
+
+from collections import Counter
 import json
 import logging
+import math
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional
-
-import faiss
-import numpy as np
+from typing import Any, Dict, List, Optional, Tuple
 
 from app.core.config import get_settings
 
 logger = logging.getLogger(__name__)
 
-_INDEX_FILENAME = "sustainability.index"
 _METADATA_FILENAME = "metadata.json"
 _SKIP_FILENAMES = {"readme.md", "readme.txt"}
+RETRIEVAL_MODEL_NAME = "bm25-pure-python"
 
-_embedder: Any = None
-_cached_index: Optional[faiss.Index] = None
+# BM25 tuning parameters (standard Okapi BM25 defaults)
+_BM25_K1 = 1.5
+_BM25_B = 0.75
+
+# Common English stopwords omitted from lexical matching.
+# Short domain acronyms such as "ac" and "led" are intentionally kept.
+_STOPWORDS = frozenset(
+    {
+        "a", "about", "above", "after", "again", "against", "all", "am", "an",
+        "and", "any", "are", "as", "at", "be", "because", "been", "before",
+        "being", "below", "between", "best", "both", "but", "by", "can",
+        "could", "did", "do", "does", "doing", "down", "during", "each",
+        "few", "for", "from", "further", "get", "give", "good", "got", "had",
+        "has", "have", "having", "he", "help", "her", "here", "hers", "him",
+        "his", "how", "i", "if", "in", "into", "is", "it", "its", "just",
+        "know", "like", "make", "many", "may", "me", "might", "more", "most",
+        "much", "must", "my", "need", "no", "nor", "not", "now", "of", "off",
+        "on", "once", "only", "or", "other", "our", "out", "over", "own",
+        "please", "same", "shall", "she", "should", "so", "some", "such",
+        "tell", "than", "that", "the", "their", "them", "then", "there",
+        "these", "they", "this", "those", "through", "to", "too", "under",
+        "until", "up", "use", "using", "very", "want", "was", "way", "ways",
+        "we", "were", "what", "when", "where", "which", "while", "who",
+        "whom", "why", "will", "with", "would", "you", "your",
+    }
+)
+
+# Light, domain-aware synonym expansion strictly for query terms (weighted lower).
+_QUERY_SYNONYMS: Dict[str, Tuple[str, ...]] = {
+    "ac": ("air", "conditioner", "cooling"),
+    "power": ("electricity", "energy"),
+    "fridge": ("refrigerator",),
+    "car": ("driving", "transport", "fuel"),
+    "commute": ("transport", "public", "fuel"),
+    "trash": ("waste", "plastic"),
+    "garbage": ("waste", "plastic"),
+    "tap": ("faucet", "leak", "water"),
+    "bill": ("consumption", "electricity", "water"),
+    "bulb": ("lighting", "led"),
+    "co2": ("co2e", "carbon", "emission"),
+    "gas": ("fuel", "petrol", "diesel"),
+}
+
 _cached_metadata: Optional[List[Dict[str, Any]]] = None
+_cached_index: Optional[Dict[str, Any]] = None
 _cached_index_dir: Optional[str] = None
 
 
@@ -29,6 +75,61 @@ def _resolve_dir(configured_path: str) -> Path:
         return path
     backend_root = Path(__file__).resolve().parents[2]
     return backend_root / path
+
+
+def _stem_token(token: str) -> str:
+    """Apply conservative suffix stripping so common sustainability word forms match."""
+    if len(token) <= 3 or token.isdigit():
+        return token
+    for suffix, min_len in (
+        ("ization", 10),
+        ("ation", 8),
+        ("ition", 8),
+        ("ments", 8),
+        ("ment", 7),
+        ("ness", 7),
+        ("ities", 8),
+        ("ity", 6),
+        ("ing", 6),
+        ("ies", 5),
+        ("ied", 5),
+        ("ers", 6),
+        ("ion", 6),
+        ("ed", 5),
+        ("es", 5),
+        ("s", 4),
+    ):
+        if token.endswith(suffix) and len(token) >= min_len:
+            if suffix in ("ies", "ied"):
+                return token[:-3] + "y"
+            stem = token[: -len(suffix)]
+            if len(stem) >= 3:
+                return stem
+    return token
+
+
+def _tokenize(text: str) -> List[str]:
+    """Tokenize text into normalized, stopword-filtered terms."""
+    if not isinstance(text, str) or not text.strip():
+        return []
+    raw_tokens = re.findall(r"[a-z0-9]+", text.lower())
+    return [_stem_token(tok) for tok in raw_tokens if tok not in _STOPWORDS]
+
+
+def _expand_query_terms(question: str) -> Dict[str, float]:
+    """Return weighted query tokens (1.0 for exact terms, 0.45 for synonyms)."""
+    if not isinstance(question, str) or not question.strip():
+        return {}
+    raw_tokens = [tok for tok in re.findall(r"[a-z0-9]+", question.lower()) if tok not in _STOPWORDS]
+    weights: Dict[str, float] = {}
+    for tok in raw_tokens:
+        stemmed = _stem_token(tok)
+        weights[stemmed] = max(weights.get(stemmed, 0.0), 1.0)
+        for syn in _QUERY_SYNONYMS.get(tok, ()) or _QUERY_SYNONYMS.get(stemmed, ()):
+            syn_stem = _stem_token(syn)
+            if syn_stem not in weights:
+                weights[syn_stem] = 0.45
+    return weights
 
 
 def _chunk_markdown(file_path: Path) -> List[Dict[str, Any]]:
@@ -46,7 +147,6 @@ def _chunk_markdown(file_path: Path) -> List[Dict[str, Any]]:
         content = " ".join(part.strip() for part in buffer if part.strip()).strip()
         if not content:
             return
-        # Keep very long sections split into ~800 char windows with small overlap
         max_len = 800
         if len(content) <= max_len:
             chunks.append(
@@ -115,86 +215,84 @@ def load_knowledge_chunks(documents_dir: Optional[Path] = None) -> List[Dict[str
     return chunks
 
 
-def _get_embedder():
-    """Lazy-load the Hugging Face sentence-transformers embedding model."""
-    global _embedder
-    if _embedder is None:
-        from sentence_transformers import SentenceTransformer
+def _build_bm25_index(chunks: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Compute lightweight in-memory BM25 statistics over the chunk list."""
+    doc_term_freqs: List[Counter] = []
+    doc_lengths: List[int] = []
+    doc_freqs: Counter = Counter()
 
-        settings = get_settings()
-        logger.info("Loading embedding model: %s", settings.embedding_model_name)
-        _embedder = SentenceTransformer(settings.embedding_model_name)
-    return _embedder
+    for chunk in chunks:
+        # Boost title and section terms modestly so topical queries rank accurately.
+        weighted_text = (
+            f"{chunk.get('doc_title', '')} "
+            f"{chunk.get('section', '')} {chunk.get('section', '')} "
+            f"{chunk.get('text', '')}"
+        )
+        tokens = _tokenize(weighted_text)
+        tf = Counter(tokens)
+        doc_term_freqs.append(tf)
+        doc_lengths.append(len(tokens))
+        for term in tf:
+            doc_freqs[term] += 1
 
+    num_docs = len(chunks)
+    avg_dl = (sum(doc_lengths) / num_docs) if num_docs > 0 else 1.0
+    idf: Dict[str, float] = {}
+    for term, df in doc_freqs.items():
+        idf[term] = math.log(((num_docs - df + 0.5) / (df + 0.5)) + 1.0)
 
-def _embed_texts(texts: List[str]) -> np.ndarray:
-    """Encode texts into L2-normalized float32 vectors for cosine similarity."""
-    model = _get_embedder()
-    vectors = model.encode(
-        texts,
-        normalize_embeddings=True,
-        convert_to_numpy=True,
-        show_progress_bar=False,
-    )
-    return np.asarray(vectors, dtype="float32")
+    return {
+        "num_docs": num_docs,
+        "avg_dl": avg_dl,
+        "doc_term_freqs": doc_term_freqs,
+        "doc_lengths": doc_lengths,
+        "idf": idf,
+    }
 
 
 def build_index(force: bool = False) -> Dict[str, Any]:
-    """Build (or reload) the FAISS index and persist it with chunk metadata."""
+    """Build (or reload) the lightweight BM25 index and chunk metadata."""
     global _cached_index, _cached_metadata, _cached_index_dir
 
     settings = get_settings()
     index_dir = _resolve_dir(settings.faiss_index_dir)
-    index_path = index_dir / _INDEX_FILENAME
     meta_path = index_dir / _METADATA_FILENAME
 
-    if not force and index_path.exists() and meta_path.exists():
-        index = faiss.read_index(str(index_path))
+    if not force and meta_path.exists():
         metadata = json.loads(meta_path.read_text(encoding="utf-8"))
-        _cached_index = index
         _cached_metadata = metadata
+        _cached_index = _build_bm25_index(metadata)
         _cached_index_dir = str(index_dir)
         return {
             "documents": sorted({item["document"] for item in metadata}),
             "total_chunks": len(metadata),
-            "embedding_model": settings.embedding_model_name,
+            "embedding_model": RETRIEVAL_MODEL_NAME,
         }
 
     chunks = load_knowledge_chunks()
     if not chunks:
         raise RuntimeError("No sustainability knowledge documents found to index.")
 
-    texts = [
-        f"{chunk['doc_title']} - {chunk['section']}: {chunk['text']}"
-        for chunk in chunks
-    ]
-    embeddings = _embed_texts(texts)
-    dimension = embeddings.shape[1]
-
-    index = faiss.IndexFlatIP(dimension)
-    index.add(embeddings)
-
     index_dir.mkdir(parents=True, exist_ok=True)
-    faiss.write_index(index, str(index_path))
     meta_path.write_text(json.dumps(chunks, indent=2), encoding="utf-8")
 
-    _cached_index = index
     _cached_metadata = chunks
+    _cached_index = _build_bm25_index(chunks)
     _cached_index_dir = str(index_dir)
 
     logger.info(
-        "Built FAISS sustainability index: %d chunks from %d documents.",
+        "Built lightweight BM25 sustainability index: %d chunks from %d documents.",
         len(chunks),
         len({c["document"] for c in chunks}),
     )
     return {
         "documents": sorted({item["document"] for item in chunks}),
         "total_chunks": len(chunks),
-        "embedding_model": settings.embedding_model_name,
+        "embedding_model": RETRIEVAL_MODEL_NAME,
     }
 
 
-def _ensure_loaded() -> tuple[faiss.Index, List[Dict[str, Any]]]:
+def _ensure_loaded() -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     settings = get_settings()
     index_dir = str(_resolve_dir(settings.faiss_index_dir))
     if (
@@ -208,18 +306,17 @@ def _ensure_loaded() -> tuple[faiss.Index, List[Dict[str, Any]]]:
 
 
 def get_index_status() -> Dict[str, Any]:
-    """Return index readiness and indexed document names without loading Torch."""
+    """Return index readiness and indexed document names with minimal memory usage."""
     settings = get_settings()
     index_dir = _resolve_dir(settings.faiss_index_dir)
-    index_path = index_dir / _INDEX_FILENAME
     meta_path = index_dir / _METADATA_FILENAME
 
-    if index_path.exists() and meta_path.exists():
+    if meta_path.exists():
         metadata = json.loads(meta_path.read_text(encoding="utf-8"))
         return {
             "documents": sorted({item["document"] for item in metadata}),
             "total_chunks": len(metadata),
-            "embedding_model": settings.embedding_model_name,
+            "embedding_model": RETRIEVAL_MODEL_NAME,
             "index_ready": True,
         }
 
@@ -227,27 +324,70 @@ def get_index_status() -> Dict[str, Any]:
     return {
         "documents": sorted({item["document"] for item in chunks}),
         "total_chunks": len(chunks),
-        "embedding_model": settings.embedding_model_name,
-        "index_ready": False,
+        "embedding_model": RETRIEVAL_MODEL_NAME,
+        "index_ready": bool(chunks),
     }
 
 
 def retrieve_relevant_chunks(question: str, top_k: Optional[int] = None) -> List[Dict[str, Any]]:
-    """Retrieve the top-k most semantically relevant sustainability chunks via FAISS."""
+    """Retrieve the top-k most relevant sustainability chunks via pure-Python BM25."""
+    query_weights = _expand_query_terms(question)
+    if not query_weights:
+        return []
+
     settings = get_settings()
     k = top_k if top_k is not None else settings.rag_top_k
     index, metadata = _ensure_loaded()
 
-    query_vec = _embed_texts([question])
-    actual_k = min(max(1, k), len(metadata))
-    scores, indices = index.search(query_vec, actual_k)
+    num_docs = index["num_docs"]
+    if num_docs == 0:
+        return []
+
+    avg_dl = index["avg_dl"] or 1.0
+    idf = index["idf"]
+    doc_term_freqs = index["doc_term_freqs"]
+    doc_lengths = index["doc_lengths"]
+
+    scored: List[Tuple[float, int]] = []
+    for idx in range(num_docs):
+        tf = doc_term_freqs[idx]
+        dl = doc_lengths[idx]
+        dl_norm = 1.0 - _BM25_B + _BM25_B * (dl / avg_dl)
+
+        bm25_raw = 0.0
+        matched_exact = False
+        for term, q_weight in query_weights.items():
+            freq = tf.get(term, 0)
+            if freq <= 0:
+                continue
+            if q_weight >= 1.0:
+                matched_exact = True
+            term_idf = idf.get(term, 0.0)
+            numerator = freq * (_BM25_K1 + 1.0)
+            denominator = freq + _BM25_K1 * dl_norm
+            bm25_raw += q_weight * term_idf * (numerator / denominator)
+
+        if bm25_raw <= 0.0:
+            continue
+
+        # Normalize BM25 score into (0, 1) cleanly so MIN_RELEVANCE_SCORE stays intuitive.
+        # Slight penalty when only synonym terms matched without any exact token match.
+        normalized = bm25_raw / (bm25_raw + 2.5)
+        if not matched_exact:
+            normalized *= 0.75
+
+        scored.append((round(normalized, 4), idx))
+
+    if not scored:
+        return []
+
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    actual_k = min(max(1, k), len(scored))
 
     results: List[Dict[str, Any]] = []
-    for score, idx in zip(scores[0].tolist(), indices[0].tolist()):
-        if idx < 0 or idx >= len(metadata):
-            continue
+    for score, idx in scored[:actual_k]:
         item = dict(metadata[idx])
-        item["score"] = round(float(score), 4)
+        item["score"] = score
         results.append(item)
 
     return results
