@@ -16,6 +16,7 @@ from app.services.recommendation_service import (
     RecommendationConfigError,
     RecommendationUpstreamError,
     call_groq_llm,
+    extract_json_object,
     is_groq_api_key_configured,
 )
 from app.core.config import get_settings
@@ -101,23 +102,50 @@ async def answer_sustainability_question(
     raw_content, model_used = await call_groq_llm(system_prompt, user_prompt)
 
     try:
-        parsed = json.loads(raw_content)
-    except (json.JSONDecodeError, TypeError) as exc:
+        parsed = extract_json_object(raw_content)
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        logger.error(
+            "RAG chatbot returned invalid JSON from model=%s: %s (len=%d)",
+            model_used,
+            type(exc).__name__,
+            len(raw_content or "") if isinstance(raw_content, str) else 0,
+        )
         raise RecommendationUpstreamError(
             "AI assistant returned an invalid JSON response. Please try again."
         ) from exc
 
-    answer = str(parsed.get("answer", "")).strip() if isinstance(parsed, dict) else ""
+    if not isinstance(parsed, dict):
+        logger.error(
+            "RAG chatbot returned unexpected JSON type=%s from model=%s",
+            type(parsed).__name__,
+            model_used,
+        )
+        raise RecommendationUpstreamError(
+            "AI assistant returned an unexpected response structure. Please try again."
+        )
+
+    raw_answer = parsed.get("answer", "")
+    if isinstance(raw_answer, list):
+        answer = "\n".join(str(part).strip() for part in raw_answer if str(part).strip()).strip()
+    else:
+        answer = str(raw_answer).strip()
     if not answer:
+        logger.error(
+            "RAG chatbot returned empty answer from model=%s (keys=%s)",
+            model_used,
+            sorted(parsed.keys()),
+        )
         raise RecommendationUpstreamError(
             "AI assistant returned an empty answer. Please try again."
         )
 
-    follow_ups = [
-        str(q).strip()
-        for q in (parsed.get("follow_up_questions") or [])
-        if str(q).strip()
-    ][:3]
+    raw_follow_ups = parsed.get("follow_up_questions")
+    if isinstance(raw_follow_ups, str):
+        follow_ups = [raw_follow_ups.strip()] if raw_follow_ups.strip() else []
+    elif isinstance(raw_follow_ups, list):
+        follow_ups = [str(q).strip() for q in raw_follow_ups if str(q).strip()][:3]
+    else:
+        follow_ups = []
 
     sources = [
         ChatSource(

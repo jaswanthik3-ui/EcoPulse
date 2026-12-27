@@ -204,3 +204,201 @@ def test_chat_sources_endpoint_returns_curated_docs():
     data = res.json()
     assert data["total_chunks"] >= 12
     assert "electricity_efficiency.md" in data["documents"]
+
+
+def test_chat_parses_json_inside_markdown_code_fence():
+    client, headers = _make_auth_client()
+    fake_chunks = [
+        {
+            "document": "electricity_efficiency.md",
+            "section": "Lighting",
+            "text": "Replace incandescent bulbs with LEDs.",
+            "score": 0.71,
+        }
+    ]
+    fenced_response = (
+        "Here is the grounded JSON:\n```json\n"
+        + json.dumps(
+            {
+                "answer": "Switch to LED lighting to lower electricity demand (electricity_efficiency.md).",
+                "follow_up_questions": ["Which appliances draw standby power?"],
+            }
+        )
+        + "\n```"
+    )
+    with (
+        patch("app.services.rag_service.retrieve_relevant_chunks", return_value=fake_chunks),
+        patch("app.services.rag_service.is_groq_api_key_configured", return_value=True),
+        patch(
+            "app.services.rag_service.call_groq_llm",
+            AsyncMock(return_value=(fenced_response, "openai/gpt-oss-120b")),
+        ),
+    ):
+        res = client.post(
+            "/api/chat/ask",
+            headers=headers,
+            json={"question": "How do LEDs save electricity?"},
+        )
+
+    assert res.status_code == 200
+    body = res.json()
+    assert body["grounded"] is True
+    assert "LED lighting" in body["answer"]
+    assert body["follow_up_questions"] == ["Which appliances draw standby power?"]
+
+
+def test_chat_invalid_model_json_returns_502():
+    client, headers = _make_auth_client()
+    fake_chunks = [
+        {
+            "document": "water_conservation.md",
+            "section": "Bathroom",
+            "text": "Install low-flow aerators.",
+            "score": 0.68,
+        }
+    ]
+    with (
+        patch("app.services.rag_service.retrieve_relevant_chunks", return_value=fake_chunks),
+        patch("app.services.rag_service.is_groq_api_key_configured", return_value=True),
+        patch(
+            "app.services.rag_service.call_groq_llm",
+            AsyncMock(return_value=("This is not valid JSON at all.", "openai/gpt-oss-120b")),
+        ),
+    ):
+        res = client.post(
+            "/api/chat/ask",
+            headers=headers,
+            json={"question": "How do I save water?"},
+        )
+    assert res.status_code == 502
+    assert "invalid json" in res.json()["detail"].lower()
+
+
+def test_chat_empty_answer_returns_502():
+    client, headers = _make_auth_client()
+    fake_chunks = [
+        {
+            "document": "water_conservation.md",
+            "section": "Bathroom",
+            "text": "Install low-flow aerators.",
+            "score": 0.68,
+        }
+    ]
+    with (
+        patch("app.services.rag_service.retrieve_relevant_chunks", return_value=fake_chunks),
+        patch("app.services.rag_service.is_groq_api_key_configured", return_value=True),
+        patch(
+            "app.services.rag_service.call_groq_llm",
+            AsyncMock(return_value=(json.dumps({"answer": "   "}), "openai/gpt-oss-120b")),
+        ),
+    ):
+        res = client.post(
+            "/api/chat/ask",
+            headers=headers,
+            json={"question": "How do I save water?"},
+        )
+    assert res.status_code == 502
+    assert "empty answer" in res.json()["detail"].lower()
+
+
+def test_chat_groq_upstream_and_rate_limit_failures():
+    from app.services.recommendation_service import (
+        RecommendationRateLimitError,
+        RecommendationUpstreamError,
+    )
+
+    client, headers = _make_auth_client()
+    fake_chunks = [
+        {
+            "document": "transport_and_fuel.md",
+            "section": "Driving",
+            "text": "Maintain tire pressure to save fuel.",
+            "score": 0.66,
+        }
+    ]
+    with (
+        patch("app.services.rag_service.retrieve_relevant_chunks", return_value=fake_chunks),
+        patch("app.services.rag_service.is_groq_api_key_configured", return_value=True),
+        patch(
+            "app.services.rag_service.call_groq_llm",
+            AsyncMock(side_effect=RecommendationUpstreamError("Unable to reach the Groq AI service.")),
+        ),
+    ):
+        res = client.post(
+            "/api/chat/ask",
+            headers=headers,
+            json={"question": "How can I save fuel?"},
+        )
+    assert res.status_code == 502
+
+    with (
+        patch("app.services.rag_service.retrieve_relevant_chunks", return_value=fake_chunks),
+        patch("app.services.rag_service.is_groq_api_key_configured", return_value=True),
+        patch(
+            "app.services.rag_service.call_groq_llm",
+            AsyncMock(side_effect=RecommendationRateLimitError("Rate limit reached.")),
+        ),
+    ):
+        res_429 = client.post(
+            "/api/chat/ask",
+            headers=headers,
+            json={"question": "How can I save fuel?"},
+        )
+    assert res_429.status_code == 429
+
+
+def test_call_groq_llm_retries_without_json_format_and_redacts_secrets(monkeypatch, caplog):
+    import asyncio
+    import logging
+    from types import SimpleNamespace
+    import groq
+    import httpx
+    from app.core.config import get_settings
+    from app.services.recommendation_service import _sanitize_error_detail, call_groq_llm
+
+    assert "[REDACTED_KEY]" in _sanitize_error_detail("bad key gsk_secret1234567890")
+    assert "gsk_secret" not in _sanitize_error_detail("bad key gsk_secret1234567890")
+    assert "my.jwt.token" not in _sanitize_error_detail("Authorization: Bearer my.jwt.token")
+
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test_fake_key_not_real")
+    monkeypatch.setenv("GROQ_MODEL", "openai/gpt-oss-120b")
+    get_settings.cache_clear()
+
+    request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    response_400 = httpx.Response(400, request=request)
+    bad_req_err = groq.BadRequestError(
+        message="json_validate_failed for gsk_test_fake_key_not_real",
+        response=response_400,
+        body={"error": {"code": "json_validate_failed", "message": "Failed to generate JSON"}},
+    )
+
+    fenced_ok = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(content='```json\n{"answer": "Use LEDs."}\n```'),
+                finish_reason="stop",
+            )
+        ]
+    )
+    create_mock = AsyncMock(side_effect=[bad_req_err, fenced_ok])
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create_mock)),
+        close=AsyncMock(),
+    )
+
+    try:
+        with (
+            caplog.at_level(logging.WARNING),
+            patch("app.services.recommendation_service.groq.AsyncGroq", return_value=fake_client),
+        ):
+            content, model_used = asyncio.run(call_groq_llm("sys", "user"))
+    finally:
+        get_settings.cache_clear()
+
+    assert model_used == "openai/gpt-oss-120b"
+    assert "Use LEDs." in content
+    assert create_mock.await_count == 2
+    assert "response_format" in create_mock.call_args_list[0].kwargs
+    assert "response_format" not in create_mock.call_args_list[1].kwargs
+    assert "gsk_test_fake_key_not_real" not in caplog.text

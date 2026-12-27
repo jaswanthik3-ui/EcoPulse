@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 import json
 import logging
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 import groq
@@ -289,11 +290,101 @@ def _coerce_item(raw_item: Any) -> Optional[RecommendationItem]:
     )
 
 
+def _sanitize_error_detail(raw: Any, secret: str = "", max_chars: int = 240) -> str:
+    """Redact API keys, bearer tokens, and control noise before logging upstream errors."""
+    text = str(raw or "")
+    if secret:
+        text = text.replace(secret, "[REDACTED]")
+    text = re.sub(r"gsk_[A-Za-z0-9_-]+", "[REDACTED_KEY]", text)
+    text = re.sub(r"(?i)bearer\s+[A-Za-z0-9._-]+", "Bearer [REDACTED]", text)
+    text = " ".join(text.split())
+    if len(text) > max_chars:
+        return text[: max_chars - 3].rstrip() + "..."
+    return text
+
+
+def _extract_groq_error_info(exc: Exception, secret: str = "") -> str:
+    """Return a concise, secret-safe summary of a Groq SDK exception."""
+    status_code = getattr(exc, "status_code", None)
+    body = getattr(exc, "body", None)
+    detail_source: Any = exc
+    if isinstance(body, dict):
+        err_obj = body.get("error")
+        if isinstance(err_obj, dict):
+            code = err_obj.get("code") or err_obj.get("type") or ""
+            msg = err_obj.get("message") or ""
+            detail_source = f"{code}: {msg}" if code and msg else (msg or code or body)
+        else:
+            detail_source = body
+    sanitized = _sanitize_error_detail(detail_source, secret=secret)
+    if status_code is not None:
+        return f"status={status_code} detail={sanitized}"
+    return f"detail={sanitized}"
+
+
+def extract_json_object(raw_text: str) -> Any:
+    """Parse JSON safely, including responses wrapped in Markdown code fences or prose."""
+    if not isinstance(raw_text, str):
+        raise ValueError("LLM response content is not a string.")
+
+    cleaned = raw_text.strip()
+    if not cleaned:
+        raise ValueError("LLM response content is empty.")
+
+    # 1. Direct JSON parse
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        pass
+
+    # 2. Markdown fenced code block (```json ... ``` or ``` ... ```)
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned, flags=re.IGNORECASE)
+    if fence_match:
+        fenced_body = fence_match.group(1).strip()
+        try:
+            return json.loads(fenced_body)
+        except json.JSONDecodeError:
+            cleaned = fenced_body
+
+    # 3. Extract the first balanced JSON object {...} from surrounding text
+    start = cleaned.find("{")
+    if start != -1:
+        depth = 0
+        in_string = False
+        escape = False
+        for idx in range(start, len(cleaned)):
+            ch = cleaned[idx]
+            if in_string:
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    in_string = False
+            else:
+                if ch == '"':
+                    in_string = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        candidate = cleaned[start : idx + 1]
+                        return json.loads(candidate)
+
+    raise json.JSONDecodeError("No valid JSON object found in LLM response.", cleaned, 0)
+
+
 def parse_llm_response(raw_text: str) -> Tuple[str, List[RecommendationItem], List[RecommendationItem]]:
     """Parse and validate structured JSON returned by Groq LLM."""
     try:
-        parsed = json.loads(raw_text)
-    except (json.JSONDecodeError, TypeError) as exc:
+        parsed = extract_json_object(raw_text)
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        logger.error(
+            "Failed to parse Groq recommendation JSON: %s (len=%d)",
+            type(exc).__name__,
+            len(raw_text or "") if isinstance(raw_text, str) else 0,
+        )
         raise RecommendationUpstreamError(
             "AI service returned an invalid JSON response. Please try again."
         ) from exc
@@ -334,40 +425,103 @@ def parse_llm_response(raw_text: str) -> Tuple[str, List[RecommendationItem], Li
 async def call_groq_llm(system_prompt: str, user_prompt: str) -> Tuple[str, str]:
     """Send a structured completion request to Groq using configured model."""
     settings = get_settings()
-    if not is_groq_api_key_configured(settings.groq_api_key):
+    api_key = (settings.groq_api_key or "").strip()
+    model = (settings.groq_model or "").strip()
+
+    if not is_groq_api_key_configured(api_key):
         raise RecommendationConfigError(
             "Groq API key is not configured. Set a valid GROQ_API_KEY in backend/.env."
         )
-
-    client = groq.AsyncGroq(api_key=settings.groq_api_key, timeout=30.0)
-    try:
-        completion = await client.chat.completions.create(
-            model=settings.groq_model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            response_format={"type": "json_object"},
-            temperature=0.4,
-            max_tokens=4096,
+    if not model:
+        raise RecommendationConfigError(
+            "Groq model is not configured. Set GROQ_MODEL in backend/.env."
         )
+
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+
+    client = groq.AsyncGroq(api_key=api_key, timeout=30.0, max_retries=1)
+    try:
+        try:
+            completion = await client.chat.completions.create(
+                model=model,
+                messages=messages,
+                response_format={"type": "json_object"},
+                temperature=0.4,
+                max_tokens=4096,
+            )
+        except groq.BadRequestError as exc:
+            err_info = _extract_groq_error_info(exc, secret=api_key)
+            lowered_info = err_info.lower()
+            if "json_validate_failed" in lowered_info or "response_format" in lowered_info:
+                logger.warning(
+                    "Groq rejected strict json_object format for model=%s (%s); retrying without response_format.",
+                    model,
+                    err_info,
+                )
+                completion = await client.chat.completions.create(
+                    model=model,
+                    messages=messages,
+                    temperature=0.4,
+                    max_tokens=4096,
+                )
+            else:
+                logger.error(
+                    "Groq bad request for model=%s: %s",
+                    model,
+                    err_info,
+                )
+                raise RecommendationUpstreamError(
+                    "AI service rejected the request. Check the configured GROQ_MODEL and try again."
+                ) from exc
+    except RecommendationUpstreamError:
+        raise
     except groq.AuthenticationError as exc:
-        logger.error("Groq authentication failed.")
+        logger.error(
+            "Groq authentication failed for model=%s: %s",
+            model,
+            _extract_groq_error_info(exc, secret=api_key),
+        )
         raise RecommendationConfigError(
             "Groq API authentication failed. Verify GROQ_API_KEY in backend/.env."
         ) from exc
     except groq.RateLimitError as exc:
-        logger.warning("Groq rate limit reached.")
+        logger.warning(
+            "Groq rate limit reached for model=%s: %s",
+            model,
+            _extract_groq_error_info(exc, secret=api_key),
+        )
         raise RecommendationRateLimitError(
             "AI recommendation service rate limit reached. Please try again shortly."
         ) from exc
     except (groq.APITimeoutError, groq.APIConnectionError) as exc:
-        logger.error("Groq connection failure: %s", type(exc).__name__)
+        logger.error(
+            "Groq connection failure (%s) for model=%s: %s",
+            type(exc).__name__,
+            model,
+            _extract_groq_error_info(exc, secret=api_key),
+        )
         raise RecommendationUpstreamError(
             "Unable to reach the Groq AI service. Please try again later."
         ) from exc
+    except groq.NotFoundError as exc:
+        logger.error(
+            "Groq model or endpoint not found for model=%s: %s",
+            model,
+            _extract_groq_error_info(exc, secret=api_key),
+        )
+        raise RecommendationUpstreamError(
+            "Configured GROQ_MODEL was not found on Groq. Please verify GROQ_MODEL."
+        ) from exc
     except groq.APIError as exc:
-        logger.error("Groq API error: %s", type(exc).__name__)
+        logger.error(
+            "Groq API error (%s) for model=%s: %s",
+            type(exc).__name__,
+            model,
+            _extract_groq_error_info(exc, secret=api_key),
+        )
         raise RecommendationUpstreamError(
             "AI recommendation service encountered an error. Please try again later."
         ) from exc
@@ -379,11 +533,19 @@ async def call_groq_llm(system_prompt: str, user_prompt: str) -> Tuple[str, str]
         content = completion.choices[0].message.content or ""
 
     if not content.strip():
+        finish_reason = (
+            completion.choices[0].finish_reason if completion.choices else None
+        )
+        logger.error(
+            "Groq returned empty content for model=%s (finish_reason=%s)",
+            model,
+            finish_reason,
+        )
         raise RecommendationUpstreamError(
             "AI service returned an empty response. Please try again."
         )
 
-    return content, settings.groq_model
+    return content, model
 
 
 def _serialize_recommendation_set(doc: Dict[str, Any]) -> RecommendationSetResponse:

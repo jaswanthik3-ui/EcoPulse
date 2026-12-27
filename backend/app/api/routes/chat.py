@@ -41,22 +41,25 @@ async def ask_chatbot(
             user_id=current_user.id,
         )
     except RecommendationConfigError as error:
+        logger.error("RAG chatbot configuration error: %s", error)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(error),
         )
     except RecommendationRateLimitError as error:
+        logger.warning("RAG chatbot rate limited: %s", error)
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=str(error),
         )
     except RecommendationUpstreamError as error:
+        logger.error("RAG chatbot upstream error: %s", error)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=str(error),
         )
     except Exception as error:
-        logger.error("RAG chatbot error: %s", type(error).__name__)
+        logger.exception("RAG chatbot unexpected error: %s", type(error).__name__)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Unable to process sustainability question right now.",
